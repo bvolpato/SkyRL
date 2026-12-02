@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 pytestmark = pytest.mark.megatron
 
@@ -40,6 +41,60 @@ _has_megatron = "megatron" in sys.modules or __import__("importlib").util.find_s
 
 
 # ---------------------------------------------------------------------------
+# Packed aligned tensors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _has_megatron, reason="megatron-core not installed")
+@pytest.mark.parametrize("targets_rolled", [False, True])
+def test_packed_fused_active_mask_is_cp_local_and_two_dimensional(targets_rolled):
+    from skyrl.backends.skyrl_train.distributed.megatron import model_utils
+
+    hidden = torch.zeros((1, 4, 128))
+    weight = torch.zeros((16, 128))
+    cu_seqlens = torch.tensor([0, 8])
+    if targets_rolled:
+        # Already this CP rank's next-token targets and mask, as the host builder lays them out.
+        target = torch.arange(4).unsqueeze(0)
+        active_mask = torch.tensor([[True, False, True, False]])
+    else:
+        target = torch.arange(8).unsqueeze(0)
+        active_mask = torch.tensor([[True, False, True, False, True, False, True, False]])
+    tp_group = object()
+    cp_group = object()
+
+    def fused_apply(*args, **kwargs):
+        # No final logit softcap here; a softcapped model (Beam) passes it by keyword.
+        assert kwargs.get("softcap") is None
+        local_mask = args[-3]
+        assert local_mask.shape == (1, 4)
+        torch.testing.assert_close(local_mask, torch.tensor([[True, False, True, False]]))
+        return torch.zeros((1, 4))
+
+    with (
+        patch.object(model_utils.torch.distributed, "get_world_size", return_value=2),
+        patch.object(model_utils.torch.distributed, "get_rank", return_value=0),
+        patch.object(model_utils, "_fused_lm_head_logprob_apply", side_effect=fused_apply),
+        patch.object(model_utils, "allgather_cp_sharded_packed_tensor", return_value=torch.zeros(8)),
+    ):
+        result = model_utils.from_parallel_hidden_to_logprobs_packed_sequences(
+            hidden,
+            weight,
+            target,
+            cu_seqlens,
+            unpacked_seqlen=8,
+            vocab_start_index=0,
+            vocab_end_index=16,
+            group=tp_group,
+            cp_group=cp_group,
+            active_mask=active_mask,
+            targets_rolled=targets_rolled,
+        )
+
+    assert result.shape == (1, 7)
+
+
+# ---------------------------------------------------------------------------
 # C1: grad_scale_func fix
 # ---------------------------------------------------------------------------
 
@@ -59,6 +114,8 @@ class TestGradScaleFunc:
         mock_config_obj.finalize_model_grads_func = None
         mock_config_obj.grad_scale_func = None
         mock_config_obj.calculate_per_token_loss = False
+        mock_config_obj.mlp_chunks_for_training = 1
+        mock_config_obj.sequence_parallel = True
 
         mock_optimizer = MagicMock()
         mock_optimizer.scale_loss = MagicMock(return_value=1.0)
@@ -89,6 +146,8 @@ class TestGradScaleFunc:
         mock_config_obj.finalize_model_grads_func = None
         mock_config_obj.grad_scale_func = None
         mock_config_obj.calculate_per_token_loss = False
+        mock_config_obj.mlp_chunks_for_training = 1
+        mock_config_obj.sequence_parallel = False
 
         with patch(
             "skyrl.backends.skyrl_train.workers.megatron.megatron_model_wrapper.get_model_config",
@@ -119,6 +178,8 @@ def test_per_token_loss_requires_no_overlap_grad_reduce(overlap_grad_reduce):
     mock_module.ddp_config.overlap_grad_reduce = overlap_grad_reduce
     mock_config_obj = MagicMock()
     mock_config_obj.calculate_per_token_loss = True
+    mock_config_obj.mlp_chunks_for_training = 1
+    mock_config_obj.sequence_parallel = False
     mock_skyrl_config = MagicMock()
     mock_skyrl_config.trainer.remove_microbatch_padding = True
 
@@ -141,6 +202,7 @@ def test_schedule_defers_sync_and_preserves_per_token_scaling(monkeypatch, per_t
     from skyrl.backends.skyrl_train.workers.megatron import (
         megatron_model_wrapper as wrapper_module,
     )
+    from skyrl.train.config import TrainerConfig
 
     class Chunk:
         def __init__(self):
@@ -165,13 +227,10 @@ def test_schedule_defers_sync_and_preserves_per_token_scaling(monkeypatch, per_t
     wrapper.actor_module = [chunk]
     wrapper.is_vlm = False
     wrapper._per_token_loss = per_token_loss
+    wrapper._fused_lm_head_block_sparse = False
     wrapper.policy_loss_fn = None
-    wrapper.cfg = SimpleNamespace(
-        policy=SimpleNamespace(
-            megatron_config=SimpleNamespace(mtp_loss_weight=1.0, mtp_loss_chunk_size=None, mtp_loss_topk=None)
-        ),
-        algorithm=SimpleNamespace(policy_loss_type="cross_entropy"),
-    )
+    wrapper.cfg = TrainerConfig()
+    wrapper.cfg.algorithm.policy_loss_type = "cross_entropy"
 
     def schedule(*, data_iterator, forward_only, **kwargs):
         batch = next(data_iterator)
@@ -179,7 +238,7 @@ def test_schedule_defers_sync_and_preserves_per_token_scaling(monkeypatch, per_t
         assert chunk.config.no_sync_func is (callbacks[0] if forward_only else None)
         assert chunk.config.grad_sync_func is (callbacks[1] if forward_only else None)
         if not forward_only:
-            chunk.gradient += batch["gradient"] * (batch["num_tokens_global"] if per_token_loss else 1)
+            chunk.gradient += batch.gradient * (batch.loss.num_tokens_global if per_token_loss else 1)
         return [{}]
 
     monkeypatch.setattr(wrapper_module, "get_forward_backward_func", lambda: schedule)
@@ -197,7 +256,9 @@ def test_schedule_defers_sync_and_preserves_per_token_scaling(monkeypatch, per_t
     monkeypatch.setattr(wrapper_module.torch.distributed, "broadcast_object_list", lambda *args, **kwargs: None)
 
     for tokens, gradient, expected in ((2, 2.0, 2.0), (3, 3.0, 5.0)):
-        batch = {"num_tokens_global": tokens, "gradient": gradient, "rollout_expert_indices": None}
+        batch = SimpleNamespace(
+            rollout_expert_indices=None, loss=SimpleNamespace(num_tokens_global=tokens), gradient=gradient
+        )
         wrapper.forward_backward_mini_batch([batch], seq_len=1, micro_batch_size=1, forward_only=forward_only)
         assert chunk.gradient == pytest.approx(0.0 if forward_only else expected)
         assert chunk.hooks_enabled

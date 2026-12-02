@@ -52,6 +52,7 @@ NOTE: vLLM natively has the same RDT engine in >=0.29. However, we retain this
 in SkyRL for faster iteration on improvements.
 """
 
+import functools
 import time
 from dataclasses import dataclass, field
 from math import prod
@@ -217,6 +218,12 @@ class SkyRLShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     present and routes each chunk to that class's owner. Derived by the trainer
     from ``WeightSource.held_names()``."""
 
+    producer_lane: list[int] = field(default_factory=list)
+    """Per producer (index into ``trainer_actor_names``), its lane
+    (``sharded_rdt_common.plan_producer_lanes``), one entry per producer.
+    Deployment ``d`` reads from lane ``d % num_lanes``; the producers derive the
+    same lane count from the same table."""
+
     num_consumers: int = 0
     """Total consumer count across the fleet, for M:N routing. Authoritative when
     > 0; at 0 the engine infers it from ``parallel_config``, which is correct for
@@ -339,6 +346,9 @@ class SkyRLShardedRDTWeightTransferEngine(
         # fused module share one entry; replay dedups. A live name absent here
         # fails the plan build.
         self._name_to_plan: dict[str, list[_Scatter]] = {}
+        # leaf module -> [(param_name, fn)]: the post-load transforms of params
+        # whose loader is a ``composed_weight_loader`` (see _composed_post_fn).
+        self._post_load_fns: dict[Any, list[tuple[str, Any]]] = {}
         # name -> (dtype_name, shape) for every init name; the bake builds its
         # lazies from this.
         self._name_meta: dict[str, tuple[str, list[int]]] = {}
@@ -488,24 +498,7 @@ class SkyRLShardedRDTWeightTransferEngine(
             raise RuntimeError("Sharded RDT engine requires a trainer producer: set " "init_info.trainer_actor_names.")
 
         consumer_id = self._resolve_consumer_id(init_info)
-        name_owner_class = list(init_info.name_owner_class or [])
-        if name_owner_class and len(name_owner_class) != len(init_info.names):
-            raise RuntimeError(
-                f"Sharded RDT engine: {len(name_owner_class)} owner-class entries " f"for {len(init_info.names)} names."
-            )
-        router = RdtRouter(
-            len(producer_names),
-            self._num_consumers(),
-            list(init_info.owner_sets) or None,
-            name_owner_class or None,
-            list(init_info.names),
-            list(init_info.group_lens),
-            # Carve the block per deployment so every replica's worker w pulls
-            # each name from the same producer, which is what lets that producer
-            # serve all of them from one slot.
-            workers_per_replica=self._workers_per_replica(init_info),
-        )
-        router.validate()
+        router = self._build_router(init_info)
 
         # A fresh router per init, never appended to: every owner index is a
         # position in these lists, so a second init_transfer_engine must not
@@ -545,12 +538,37 @@ class SkyRLShardedRDTWeightTransferEngine(
         router.bind(actors, methods, consumer_id)
         self._router = router
         logger.info(
-            "Sharded RDT engine (consumer %d) bound to all %d producers " "(batched method %r, %d owner class(es))",
+            "Sharded RDT engine (consumer %d) bound to all %d producers "
+            "(batched method %r, %d owner class(es), %d lane(s))",
             consumer_id,
             len(producer_names),
             init_info.produce_method_name,
             len(init_info.owner_sets) or 1,
+            router.num_lanes,
         )
+
+    def _build_router(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> RdtRouter:
+        """The validated, unbound router for this fleet's wire data."""
+        name_owner_class = list(init_info.name_owner_class or [])
+        if name_owner_class and len(name_owner_class) != len(init_info.names):
+            raise RuntimeError(
+                f"Sharded RDT engine: {len(name_owner_class)} owner-class entries " f"for {len(init_info.names)} names."
+            )
+        router = RdtRouter(
+            len(init_info.trainer_actor_names),
+            self._num_consumers(),
+            list(init_info.owner_sets) or None,
+            name_owner_class or None,
+            list(init_info.names),
+            list(init_info.group_lens),
+            # Carve the block per deployment so every replica's worker w pulls
+            # each name from the same producer, which is what lets that producer
+            # serve all of them from one slot.
+            workers_per_replica=self._workers_per_replica(init_info),
+            producer_lane=list(init_info.producer_lane),
+        )
+        router.validate()
+        return router
 
     def _workers_per_replica(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> int:
         """Consumers per inference deployment, assuming a uniform fleet.
@@ -674,9 +692,16 @@ class SkyRLShardedRDTWeightTransferEngine(
             finalize_layerwise_reload,
         )
 
+        from skyrl.backends.skyrl_train.patches.vllm.patch_moe_kernel_constants import (
+            restore_moe_kernel_constants,
+        )
+
         self.drain_pending()
         with torch.device(self.device):
             finalize_layerwise_reload(self.model, self.model_config)
+            # A sleep for the sync (offload_kv_for_weight_sync) zeroes MoE kernel
+            # constants that no reload rebuilds.
+            restore_moe_kernel_constants(self.model)
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
         """Receive one update. Unlike the base, does NOT issue a per-update
@@ -847,6 +872,7 @@ class SkyRLShardedRDTWeightTransferEngine(
             init_info.dtype_names,
             init_info.shapes,
         )
+        self._post_load_fns.clear()
         self._name_meta = {n: (d, s) for n, d, s in zip(names, dtype_names, shapes)}
         if not names:
             return
@@ -887,6 +913,13 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._live_names = set(recorder.copied_names)
 
         n_groups = len({id(g) for g in self._name_to_plan.values()})
+        if self._post_load_fns:
+            logger.info(
+                "Sharded RDT: %d param(s) carry a composed post-load transform, re-applied after "
+                "each sync's scatter (e.g. %s)",
+                sum(len(v) for v in self._post_load_fns.values()),
+                next(f"{type(m).__name__}.{n}" for m, v in self._post_load_fns.items() for n, _ in v),
+            )
         logger.info(
             "Sharded RDT dry-run baked %d/%d names into %d leaf modules " "(%d live) in %.3fs",
             len(self._name_to_plan),
@@ -941,6 +974,12 @@ class SkyRLShardedRDTWeightTransferEngine(
                     continue
                 # Bypass online_process_loader: stamp the *original* loader.
                 original = _get_original_loader(tensor)
+                # Reload metadata can retain a prior bake's recording stamp.
+                while hasattr(original, "_rdt_stamp_inner"):
+                    original = original._rdt_stamp_inner
+                post_fn = _composed_post_fn(original)
+                if post_fn is not None:
+                    self._post_load_fns.setdefault(module, []).append((name, post_fn))
                 tensor.weight_loader = _make_stamp(module, name, original)
 
     def _restore_after_dry_run(self, model: torch.nn.Module) -> None:
@@ -1389,6 +1428,13 @@ class SkyRLShardedRDTWeightTransferEngine(
             for layer in layers:
                 info = LAYERWISE_INFO.get(layer)
                 assert info is not None  # completed leaf module is set up for reload
+                # The replay copies checkpoint bytes and never runs the loader, so
+                # a composed loader's post-step must be re-run here, once the
+                # module's last scatter has landed -- exactly what
+                # ``composed_loader`` does after its inner copy.
+                for pname, fn in self._post_load_fns.get(layer, ()):
+                    param = getattr(layer, pname)
+                    param.data.copy_(fn(param))
                 quant_method = getattr(layer, "quant_method", None)
                 if isinstance(quant_method, QuantizeMethodBase):
                     if hasattr(layer, "_already_called_process_weights_after_loading"):
@@ -1443,6 +1489,7 @@ class SkyRLShardedRDTWeightTransferEngine(
         self._router = None
         # Drop strong references to baked modules so the model can be freed.
         self._name_to_plan.clear()
+        self._post_load_fns.clear()
         self._name_meta.clear()
         self._live_names.clear()
         # Drop the cached plan (holds _Scatter refs to the baked layers).
@@ -1450,6 +1497,60 @@ class SkyRLShardedRDTWeightTransferEngine(
         # Release the receive buffers (their NIXL registration is pinned for the
         # process lifetime; freeing the tensors just drops our strong refs).
         self._dest_buffers = [{} for _ in range(self._ring_depth)]
+
+
+def _composed_post_fn(loader: Any) -> Any:
+    """The post-load transform of a vLLM ``composed_weight_loader``, or None.
+
+    ``composed_weight_loader(loader, fn)`` runs ``loader`` and then
+    ``param.data.copy_(fn(param))`` -- Mamba2 loads ``A`` this way, as
+    ``-exp(A_log)``. During the bake ``param`` is a meta tensor, not a
+    ``FakeRDTTensor``, so ``fn`` records nothing: only the inner copy of the raw
+    checkpoint slice is baked. Replaying that alone lands ``A_log`` in ``A``,
+    which silently breaks every SSM layer (positive ``A``: the state grows instead
+    of decaying, and generations stop terminating). ``fn`` is recovered from the
+    closure so the replay can re-apply it.
+
+    Recognition is by identity against a probe built from the installed vLLM (see
+    ``_composed_loader_probe``), not by function or variable name, so a rename
+    upstream cannot quietly bring the bug back.
+    """
+    code, fn_cell = _composed_loader_probe()
+    if getattr(loader, "__code__", None) is not code:
+        return None
+    return loader.__closure__[fn_cell].cell_contents
+
+
+@functools.lru_cache(maxsize=None)
+def _composed_loader_probe() -> "tuple[Any, int]":
+    """``(code object, closure index of fn)`` of the installed vLLM's composed loaders.
+
+    Found by composing two sentinels and locating the sentinel ``fn`` in the
+    result's closure. Raises if vLLM no longer builds composed loaders as a
+    closure over ``fn``: this engine could then no longer see their post-load
+    transforms, and baking anyway would silently corrupt every param loaded that
+    way. Fail loudly instead.
+    """
+    from vllm.model_executor.model_loader.weight_utils import composed_weight_loader
+
+    def sentinel_loader(param, loaded_weight):  # pragma: no cover - never called
+        return None
+
+    def sentinel_fn(x):  # pragma: no cover - never called
+        return x
+
+    probe = composed_weight_loader(sentinel_loader, sentinel_fn)
+    code = getattr(probe, "__code__", None)
+    cells = [c.cell_contents for c in (getattr(probe, "__closure__", None) or ())]
+    fn_cell = next((i for i, c in enumerate(cells) if c is sentinel_fn), None)
+    if code is None or fn_cell is None:
+        raise RuntimeError(
+            "Sharded RDT: vLLM's composed_weight_loader no longer returns a closure over its "
+            f"post-load fn (got {type(probe).__name__}), so the bake cannot recover the transforms "
+            "it applies after loading (e.g. Mamba2's A = -exp(A_log)). Update _composed_post_fn "
+            "for this vLLM before using sharded_rdt."
+        )
+    return code, fn_cell
 
 
 def _plan_digest(keys_per_chunk: list) -> str:

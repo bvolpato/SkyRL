@@ -12,6 +12,8 @@ Adapted from the vLLM RDT fork (`tests/distributed/test_weight_transfer.py`).
 Marked `vllm`: `sharded_rdt_base` imports the base ABCs from the wheel.
 """
 
+from functools import cached_property
+
 import pytest
 import torch
 
@@ -24,12 +26,15 @@ from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_base import 
     ParamMeta,
     layerwise_groups,
 )
+from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.sharded_rdt_common import (  # noqa: E402
+    TrainerCopy,
+)
 
 
 class TestGroupedWeightSourceContract:
     """`groups()` / `iter_groups()` on the GroupedWeightSource ABC. Group indices are
     what backends gather and free by, and `held_names()` is what narrows them,
-    so the default must agree with `layerwise_groups` over `metadata()`."""
+    so the default must agree with `layerwise_groups` over `metadata`."""
 
     class _Source(GroupedWeightSource):
         """Minimal source over an ordered (name, tensor) list, optionally owning
@@ -44,13 +49,17 @@ class TestGroupedWeightSourceContract:
                 all_groups = layerwise_groups(names)
                 self._held = [n for i in sorted(set(owned)) for n in all_groups[i]]
 
+        @cached_property
         def metadata(self):
             return [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in self._pairs]
 
         def held_names(self):
             return self._held
 
-        def __iter__(self):
+        def trainer_copy(self):
+            return TrainerCopy(0, 1)
+
+        def iter_full(self):
             pairs = self._pairs
             if self._owned is not None:
                 all_groups = layerwise_groups([n for n, _ in pairs])
@@ -143,7 +152,7 @@ class TestRdtFsdpWeightSource:
     """RDT's FSDP source is the shared one re-ordered **group-major**.
 
     That reorder is not cosmetic: ``layerwise_groups`` must partition
-    ``metadata()`` exactly, because that partition IS the group index the
+    ``metadata`` exactly, because that partition IS the group index the
     consumers' pull plans and the producer's free barrier are keyed on. A
     ``state_dict()`` whose layers interleave with the pre/post block would
     otherwise produce groups that are not contiguous runs of the metadata.
@@ -183,7 +192,7 @@ class TestRdtFsdpWeightSource:
 
     def test_reorders_into_group_major_order(self):
         src = self._source(self._INTERLEAVED)
-        assert [m.name for m in src.metadata()] == [
+        assert [m.name for m in src.metadata] == [
             "model.embed_tokens.weight",
             "model.layers.0.a",
             "model.layers.1.a",
@@ -193,7 +202,7 @@ class TestRdtFsdpWeightSource:
     def test_groups_partition_metadata_exactly(self):
         src = self._source(self._INTERLEAVED)
         flat = [n for g in src.groups() for n in g]
-        assert flat == [m.name for m in src.metadata()]
+        assert flat == [m.name for m in src.metadata]
         assert src.groups() == [
             ["model.embed_tokens.weight"],
             ["model.layers.0.a"],
@@ -214,8 +223,8 @@ class TestRdtFsdpWeightSource:
 
     def test_channels_agree_after_the_reorder(self):
         src = self._source(self._INTERLEAVED)
-        meta = src.metadata()
-        pairs = list(src)
+        meta = src.metadata
+        pairs = list(src.iter_full())
         assert [m.name for m in meta] == [n for n, _ in pairs]
         assert [m.shape for m in meta] == [tuple(t.shape) for _, t in pairs]
         assert [m.dtype for m in meta] == [t.dtype for _, t in pairs]
@@ -262,8 +271,8 @@ class TestRdtMegatronWeightSource:
 
     def test_instantiates_and_streams(self):
         src = self._source(["model.embed_tokens.weight", "model.layers.0.a"])
-        assert [m.name for m in src.metadata()] == ["model.embed_tokens.weight", "model.layers.0.a"]
-        assert [n for n, _ in src] == ["model.embed_tokens.weight", "model.layers.0.a"]
+        assert [m.name for m in src.metadata] == ["model.embed_tokens.weight", "model.layers.0.a"]
+        assert [n for n, _ in src.iter_full()] == ["model.embed_tokens.weight", "model.layers.0.a"]
 
     def test_groups_partition_the_bridges_canonical_order(self):
         """The bridge yields HF-canonical order, which is already
@@ -280,6 +289,13 @@ class TestRdtMegatronWeightSource:
         """Whole-model residency is the point for a pull backend: each producer
         must be able to serve its bound consumer the complete model."""
         assert self._source(["model.layers.0.a"]).held_names() is None
+
+    def test_every_rank_is_its_own_copy(self, monkeypatch):
+        """Each rank exports the whole model, so it is a full copy by itself."""
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 3)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+        assert self._source(["model.layers.0.a"]).trainer_copy() == TrainerCopy(3, 8)
 
 
 class TestExpertNameResolution:

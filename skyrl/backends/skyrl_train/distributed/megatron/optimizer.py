@@ -16,25 +16,37 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Union
+from typing import Optional, Union
 
 import torch
-from megatron.core.optimizer import OptimizerConfig
+from megatron.core.optimizer import OptimizerConfig, get_standard_config_overrides
 from megatron.core.optimizer import (
     get_megatron_optimizer as get_megatron_optimizer_native,
 )
-from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.optimizer.optimizer_config import ParamKey, ParamWithNamePredicate
+from megatron.core.optimizer_param_scheduler import (
+    OptimizerParamScheduler,
+    ParamGroupOverride,
+)
 from omegaconf import DictConfig
 
 from skyrl.backends.skyrl_train.distributed.megatron.optimizer_dtype import (
     coerce_optimizer_dtype_kwargs,
 )
+from skyrl.backends.skyrl_train.distributed.megatron.optimizer_offload_to_disk import (
+    build_optimizer_offloaded_to_disk,
+)
+from skyrl.backends.skyrl_train.mtp.grad_clip import is_mtp_param_name
 from skyrl.train.config import OptimizerConfig as SkyRLOptimizerConfig
+from skyrl.train.config.config import MegatronOptimizerOffloadToDiskConfig
 
 
 def init_megatron_optim_config(
     optim_config: Union[SkyRLOptimizerConfig, DictConfig], optimizer_config_kwargs: dict
 ) -> OptimizerConfig:
+    # The Tinker server rewrites lr/betas/eps/weight_decay and the per-step clip before every
+    # step (set_optimizer_hparams in the workers), so whatever this bakes in is only what runs
+    # until the first AdamParams-bearing optim_step arrives.
     adam_betas = getattr(optim_config, "adam_betas", (0.9, 0.999))
     optim_args = {
         "optimizer": getattr(optim_config, "optimizer", "adam"),
@@ -55,15 +67,53 @@ def init_megatron_optim_config(
     return config
 
 
+def mtp_lr_config_overrides(config: OptimizerConfig, mtp_lr: float) -> dict:
+    """Megatron's standard per-parameter overrides, plus an own learning rate for the MTP heads.
+
+    The heads' group runs the policy's schedule between ``mtp_lr`` and a ``min_lr`` at the policy's
+    ``min_lr / lr`` ratio. Matched by name (``is_mtp_param_name``), like the heads' separate grad clip.
+    The ``skyrl_mtp_heads`` key tags the heads' groups for ``mtp_heads_lr``: Megatron copies an override's
+    keys into the param group, and the ``max_lr`` alone can match other groups (the policy's lr, ``decoupled_lr``).
+    """
+    overrides = get_standard_config_overrides(config)
+    heads = ParamKey(
+        with_name_predicate=ParamWithNamePredicate(name="mtp_heads", fn=lambda param, name: is_mtp_param_name(name))
+    )
+    min_lr = mtp_lr * config.min_lr / config.lr if config.lr else 0.0
+    overrides[heads] = ParamGroupOverride(max_lr=mtp_lr, min_lr=min_lr, skyrl_mtp_heads=True)
+    return overrides
+
+
+def mtp_heads_lr(optimizer, mtp_lr: Optional[float]) -> float:
+    """The MTP heads' current learning rate: their own groups' (found by the ``skyrl_mtp_heads`` tag their override
+    sets) when ``mtp_lr`` is set, else the policy's ``param_groups[0]``, which then holds them. Megatron aligns the
+    param groups across ranks, so a rank without heads (a PP stage without the MTP layer) still has their groups,
+    empty, tagged and scheduled. The heads can span several groups (weight decay, expert parallel), all on one
+    schedule."""
+    groups = optimizer.param_groups
+    if mtp_lr is None:
+        return groups[0]["lr"]
+    heads = [g["lr"] for g in groups if g.get("skyrl_mtp_heads")]
+    assert heads, f"no optimizer param group has the MTP heads' skyrl_mtp_heads tag (trainer.mtp.lr={mtp_lr})"
+    return heads[0]
+
+
 def get_megatron_optimizer(
     model,
     config: OptimizerConfig,
+    offload_to_disk: Optional[MegatronOptimizerOffloadToDiskConfig] = None,
+    mtp_lr: Optional[float] = None,
 ):
-    # Base optimizer.
-    return get_megatron_optimizer_native(
-        config=config,
-        model_chunks=model,
-    )
+    """Build Megatron's optimizer; with ``offload_to_disk`` its state lives on node-local disk, and ``mtp_lr`` gives
+    the MTP heads their own learning rate."""
+    if offload_to_disk is not None:
+        # The disk-offloaded optimizer builds Megatron's standard param groups, without the heads' own group.
+        if mtp_lr is not None:
+            raise ValueError("optimizer_offload_to_disk does not support trainer.mtp.lr")
+        return build_optimizer_offloaded_to_disk(model, config, offload_to_disk)
+    # Only an own MTP-head lr adds overrides; otherwise Megatron applies its standard ones itself.
+    native_kwargs = {} if mtp_lr is None else {"config_overrides": mtp_lr_config_overrides(config, mtp_lr)}
+    return get_megatron_optimizer_native(config=config, model_chunks=model, **native_kwargs)
 
 
 def get_megatron_optimizer_param_scheduler(
