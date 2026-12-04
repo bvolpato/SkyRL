@@ -253,6 +253,7 @@ def test_schedule_defers_sync_and_preserves_per_token_scaling(monkeypatch, per_t
             get_pipeline_model_parallel_group=lambda: None,
         ),
     )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     monkeypatch.setattr(wrapper_module.torch.distributed, "broadcast_object_list", lambda *args, **kwargs: None)
 
     for tokens, gradient, expected in ((2, 2.0, 2.0), (3, 3.0, 5.0)):
